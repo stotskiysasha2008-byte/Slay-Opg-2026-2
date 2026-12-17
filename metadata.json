@@ -1,0 +1,8 @@
+{
+  "name": "Премия Slay OPG",
+  "description": "Ежегодная премия компании друзей Slay OPG: номинации, прикрепление фото, голосование на сайте и через Telegram-бота, админ-панель и подсчет итогов в реальном времени.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
