@@ -8,6 +8,14 @@ import { NominationDetailModal } from './components/NominationDetailModal';
 import { NominationsSection } from './components/NominationsSection';
 import { TelegramSection } from './components/TelegramSection';
 import { WinnersShowcase } from './components/WinnersShowcase';
+import {
+  castVoteInSupabase,
+  fetchAwardsState,
+  getAdminSession,
+  onAdminAuthChange,
+  signOutAdmin,
+  subscribeAwardsRealtime,
+} from './lib/awardsApi';
 import { AwardsStatePayload, Nomination } from './lib/awardsLogic';
 
 function getOrCreateBrowserVoterKey(): string {
@@ -44,68 +52,48 @@ export default function App() {
 
   const [selectedNominationId, setSelectedNominationId] = useState<number | null>(null);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
-  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
 
   const myVotesRef = useRef<Record<number, number>>({});
 
-  const fetchState = useCallback(async () => {
+  const loadState = useCallback(async () => {
     try {
-      const res = await fetch(`/api/state?voterKey=web:${encodeURIComponent(voterKey)}`);
-      if (!res.ok) throw new Error('Failed to load state');
-      const data = (await res.json()) as AwardsStatePayload;
+      const data = await fetchAwardsState(voterKey);
       myVotesRef.current = data.myVotes;
       setState(data);
       setLoadError(null);
-    } catch {
-      setLoadError('Не удалось загрузить данные премии. Попробуйте обновить страницу.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Не удалось загрузить данные премии из Supabase.';
+      setLoadError(msg);
     }
   }, [voterKey]);
 
   useEffect(() => {
-    void fetchState();
-  }, [fetchState]);
+    void loadState();
+  }, [loadState]);
 
-  // Real-time WebSocket subscription
+  // Supabase Realtime subscription (replaces local /ws WebSocket)
   useEffect(() => {
-    let ws: WebSocket | null = null;
-    let reconnectTimer: number | null = null;
-    let disposed = false;
+    return subscribeAwardsRealtime(() => {
+      void loadState();
+    });
+  }, [loadState]);
 
-    const connect = () => {
-      if (disposed) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data) as {
-            type?: string;
-            state?: AwardsStatePayload;
-          };
-          if (msg.type === 'state:sync' && msg.state) {
-            const incoming = msg.state;
-            setState((prev) => ({
-              ...incoming,
-              myVotes: prev?.myVotes ?? myVotesRef.current,
-            }));
-          }
-        } catch {
-          // Ignore malformed ws message
-        }
-      };
-
-      ws.onclose = () => {
-        if (!disposed) {
-          reconnectTimer = window.setTimeout(connect, 2500);
-        }
-      };
-    };
-
-    connect();
+  // Keep admin auth session in sync with Supabase Auth
+  useEffect(() => {
+    let active = true;
+    void getAdminSession().then((session) => {
+      if (active) setAdminEmail(session?.user?.email ?? null);
+    });
+    const unsubscribe = onAdminAuthChange((session) => {
+      setAdminEmail(session?.user?.email ?? null);
+    });
     return () => {
-      disposed = true;
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
-      ws?.close();
+      active = false;
+      unsubscribe();
     };
   }, []);
 
@@ -119,39 +107,39 @@ export default function App() {
   };
 
   const handleVote = async (nominationId: number, nomineeId: number) => {
+    if (!state) return;
     setVoteError(null);
     setVotingBusyKey(`${nominationId}:${nomineeId}`);
     try {
-      const res = await fetch('/api/vote', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          nominationId,
-          nomineeId,
-          voterKey,
-          voterName,
-        }),
+      const nextState = await castVoteInSupabase({
+        nominationId,
+        nomineeId,
+        voterKey,
+        voterName,
+        currentStatus: state.status,
+        votingStartsAt: state.votingStartsAt,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setVoteError(data.error || 'Не удалось учесть голос.');
-        return;
-      }
-      const nextState = data as AwardsStatePayload;
       myVotesRef.current = nextState.myVotes;
       setState(nextState);
-    } catch {
-      setVoteError('Ошибка сети при отправке голоса.');
+    } catch (err) {
+      setVoteError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Не удалось учесть голос.',
+      );
     } finally {
       setVotingBusyKey(null);
     }
   };
 
   const handleStateUpdatedFromAdmin = (nextState: AwardsStatePayload) => {
-    setState((prev) => ({
-      ...nextState,
-      myVotes: prev?.myVotes ?? myVotesRef.current,
-    }));
+    myVotesRef.current = nextState.myVotes;
+    setState(nextState);
+  };
+
+  const handleAdminLogout = async () => {
+    await signOutAdmin();
+    setAdminEmail(null);
   };
 
   const selectedNomination: Nomination | null = useMemo(() => {
@@ -167,7 +155,7 @@ export default function App() {
           <p className="text-sm text-[#A1A1AA]">{loadError}</p>
           <button
             type="button"
-            onClick={() => void fetchState()}
+            onClick={() => void loadState()}
             className="rounded-lg bg-[#D4AF37] px-5 py-2 text-sm font-semibold text-[#09090B]"
           >
             Повторить
@@ -185,10 +173,12 @@ export default function App() {
     );
   }
 
+  const isAdminAuthed = Boolean(adminEmail);
+
   return (
     <div className="min-h-screen bg-[#09090B] text-[#F4F2EC]">
       <Header
-        isAdminAuthed={Boolean(adminToken)}
+        isAdminAuthed={isAdminAuthed}
         onOpenAdmin={() => setAdminModalOpen(true)}
       />
 
@@ -276,9 +266,10 @@ export default function App() {
         open={adminModalOpen}
         onClose={() => setAdminModalOpen(false)}
         state={state}
-        adminToken={adminToken}
-        onAuthSuccess={(token) => setAdminToken(token)}
-        onLogout={() => setAdminToken(null)}
+        voterKey={voterKey}
+        isAdminAuthed={isAdminAuthed}
+        adminEmail={adminEmail}
+        onLogout={handleAdminLogout}
         onStateUpdated={handleStateUpdatedFromAdmin}
       />
     </div>

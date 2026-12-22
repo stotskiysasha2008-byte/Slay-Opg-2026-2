@@ -27,11 +27,9 @@ export function TelegramSection({ telegram, onOpenAdmin }: TelegramSectionProps)
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <div className="text-base font-semibold text-[#F4F2EC]">
-                    {telegram.running && telegram.username
+                    {telegram.username
                       ? `@${telegram.username}`
-                      : telegram.configured
-                        ? 'Токен задан — ожидание ответа Telegram'
-                        : 'Требуется TELEGRAM_BOT_TOKEN в Secrets'}
+                      : 'Укажите username бота в админ-панели'}
                   </div>
                   <div className="mt-0.5 text-xs text-[#8E8E98]">
                     Привязанных Telegram-админов: {telegram.adminCount}

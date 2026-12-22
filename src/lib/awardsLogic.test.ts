@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  assembleAwardsState,
+  buildPreviewAwardsState,
   computeCountdown,
   computeNominationResults,
   formatVotingStartLabel,
@@ -103,4 +105,65 @@ test('sanitizeImageUrl allows local assets/uploads and http/https, blocks javasc
 test('slugifyTitle transliterates Russian titles cleanly', () => {
   assert.equal(slugifyTitle('Прорыв года'), 'proryv-goda');
   assert.equal(slugifyTitle('Slay King OPG'), 'slay-king-opg');
+});
+
+test('assembleAwardsState aggregates Supabase rows, channel counts, myVotes, and sanitizes URLs', () => {
+  const payload = assembleAwardsState({
+    settings: [
+      { key: 'season_title', value: 'Slay OPG Test' },
+      { key: 'voting_status', value: 'active' },
+      { key: 'voting_starts_at', value: '2026-12-25T00:00:00+03:00' },
+      { key: 'telegram_bot_username', value: '@slay_opg_bot' },
+      { key: 'telegram_admin_ids', value: '101, 202' },
+    ],
+    participants: [
+      { id: 10, name: 'Саша Стоцкий', handle: '@Baton_Wav', tagline: '', avatar_url: null },
+      { id: 11, name: 'Сергей Грищук', handle: '@Tw1bet', tagline: '', avatar_url: 'javascript:alert(1)' },
+    ],
+    nominations: [
+      {
+        id: 1,
+        slug: 'slay-king-1',
+        title: 'Slay King OPG',
+        description: 'Тест',
+        category: 'Неизвестная',
+        image_url: 'javascript:alert(1)',
+        sort_order: 2,
+      },
+    ],
+    nominees: [
+      { id: 100, nomination_id: 1, participant_id: 10, custom_label: 'old', pitch: '', sort_order: 1 },
+      { id: 101, nomination_id: 1, participant_id: null, custom_label: 'Свой вариант', pitch: 'фишка', sort_order: 2 },
+    ],
+    votes: [
+      { nomination_id: 1, nominee_id: 100, voter_key: 'web:me', source: 'web' },
+      { nomination_id: 1, nominee_id: 100, voter_key: 'tg:42', source: 'telegram' },
+      { nomination_id: 1, nominee_id: 101, voter_key: 'web:other', source: 'web' },
+    ],
+    voterKey: 'web:me',
+    nowMs: Date.parse('2026-12-01T00:00:00Z'),
+  });
+
+  assert.equal(payload.seasonTitle, 'Slay OPG Test');
+  assert.equal(payload.effectivePhase, 'active');
+  assert.equal(payload.totalVotes, 3);
+  assert.equal(payload.totalParticipants, 2);
+  assert.equal(payload.myVotes[1], 100);
+  assert.equal(payload.telegram.username, 'slay_opg_bot');
+  assert.equal(payload.telegram.adminCount, 2);
+  assert.equal(payload.participants[1].avatarUrl, null);
+  assert.equal(payload.nominations[0].category, 'Специальные');
+  assert.equal(payload.nominations[0].imageUrl, null);
+  assert.equal(payload.nominations[0].nominees[0].label, 'Саша Стоцкий');
+  assert.equal(payload.nominations[0].nominees[0].webVotes, 1);
+  assert.equal(payload.nominations[0].nominees[0].telegramVotes, 1);
+  assert.equal(payload.nominations[0].nominees[0].votes, 2);
+});
+
+test('buildPreviewAwardsState yields 20 nominations and 32 participants', () => {
+  const state = buildPreviewAwardsState('@demo_bot');
+  assert.equal(state.nominations.length, 20);
+  assert.equal(state.participants.length, 32);
+  assert.equal(state.telegram.username, 'demo_bot');
+  assert.equal(state.totalVotes, 0);
 });

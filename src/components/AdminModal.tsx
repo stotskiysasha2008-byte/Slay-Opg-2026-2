@@ -1,5 +1,20 @@
-import { ImagePlus, KeyRound, Plus, Trash2, X } from 'lucide-react';
+import { Database, ImagePlus, KeyRound, Plus, Trash2, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import {
+  addNomineeInSupabase,
+  createNominationInSupabase,
+  createParticipantInSupabase,
+  createTelegramLinkCodeInSupabase,
+  deleteNominationInSupabase,
+  deleteNomineeInSupabase,
+  deleteParticipantInSupabase,
+  resetAllVotesInSupabase,
+  seedInitialDataToSupabase,
+  signInAdmin,
+  updateNominationInSupabase,
+  updateSettingsInSupabase,
+  uploadNominationImage,
+} from '../lib/awardsApi';
 import {
   AwardsStatePayload,
   NOMINATION_CATEGORIES,
@@ -8,14 +23,16 @@ import {
   NominationCategory,
   VotingStatus,
 } from '../lib/awardsLogic';
+import { isSupabaseConfigured } from '../lib/supabase';
 
 interface AdminModalProps {
   open: boolean;
   onClose: () => void;
   state: AwardsStatePayload;
-  adminToken: string | null;
-  onAuthSuccess: (token: string) => void;
-  onLogout: () => void;
+  voterKey: string;
+  isAdminAuthed: boolean;
+  adminEmail: string | null;
+  onLogout: () => Promise<void>;
   onStateUpdated: (nextState: AwardsStatePayload) => void;
 }
 
@@ -25,15 +42,13 @@ export function AdminModal({
   open,
   onClose,
   state,
-  adminToken,
-  onAuthSuccess,
+  voterKey,
+  isAdminAuthed,
+  adminEmail,
   onLogout,
   onStateUpdated,
 }: AdminModalProps) {
-  const [authStatus, setAuthStatus] = useState<{
-    needsSetup: boolean;
-    envManaged: boolean;
-  } | null>(null);
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
@@ -41,9 +56,13 @@ export function AdminModal({
   const [activeTab, setActiveTab] = useState<AdminTab>('ceremony');
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+  const [seedBusy, setSeedBusy] = useState(false);
 
   // Ceremony tab state
   const [seasonTitleInput, setSeasonTitleInput] = useState(state.seasonTitle);
+  const [telegramUsernameInput, setTelegramUsernameInput] = useState(
+    state.telegram.username ?? '',
+  );
   const [startDateInput, setStartDateInput] = useState(() =>
     toLocalDateTimeInput(state.votingStartsAt),
   );
@@ -74,6 +93,7 @@ export function AdminModal({
 
   useEffect(() => {
     setSeasonTitleInput(state.seasonTitle);
+    setTelegramUsernameInput(state.telegram.username ?? '');
     setStartDateInput(toLocalDateTimeInput(state.votingStartsAt));
     if (
       state.nominations.length > 0 &&
@@ -83,20 +103,7 @@ export function AdminModal({
     }
   }, [state, targetNomId]);
 
-  useEffect(() => {
-    if (!open || adminToken) return;
-    fetch('/api/auth/status')
-      .then((r) => r.json())
-      .then((data) => setAuthStatus(data))
-      .catch(() => setAuthStatus({ needsSetup: false, envManaged: false }));
-  }, [open, adminToken]);
-
   if (!open) return null;
-
-  const authHeaders = () => ({
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${adminToken ?? ''}`,
-  });
 
   const showSuccess = (msg: string) => {
     setActionErr(null);
@@ -104,26 +111,24 @@ export function AdminModal({
     window.setTimeout(() => setActionMsg(null), 3000);
   };
 
+  const showError = (err: unknown, fallback: string) => {
+    const msg = err instanceof Error && err.message ? err.message : fallback;
+    setActionErr(msg);
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
     setAuthBusy(true);
     try {
-      const endpoint = authStatus?.needsSetup ? '/api/auth/claim' : '/api/auth/login';
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Ошибка авторизации.');
-        return;
-      }
+      await signInAdmin(email, password);
       setPassword('');
-      onAuthSuccess(data.token);
-    } catch {
-      setAuthError('Сетевая ошибка при входе.');
+    } catch (err) {
+      setAuthError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Ошибка входа через Supabase Auth.',
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -134,49 +139,30 @@ export function AdminModal({
     onUrl: (url: string) => void,
   ): Promise<void> => {
     setActionErr(null);
-    const reader = new FileReader();
-    reader.onload = async () => {
-      try {
-        const dataUrl = String(reader.result || '');
-        const res = await fetch('/api/admin/upload', {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify({ dataUrl, filename: file.name }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          setActionErr(data.error || 'Не удалось загрузить файл.');
-          return;
-        }
-        onUrl(data.url);
-        showSuccess('Изображение загружено');
-      } catch {
-        setActionErr('Ошибка загрузки файла.');
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const publicUrl = await uploadNominationImage(file);
+      onUrl(publicUrl);
+      showSuccess('Изображение загружено в Supabase Storage');
+    } catch (err) {
+      showError(err, 'Не удалось загрузить файл.');
+    }
   };
 
   const handlePhaseChange = async (status: VotingStatus) => {
     setActionErr(null);
-    const res = await fetch('/api/admin/settings', {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({ status }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось изменить статус.');
-      return;
+    try {
+      const next = await updateSettingsInSupabase({ status }, voterKey);
+      onStateUpdated(next);
+      showSuccess(
+        status === 'active'
+          ? 'Голосование открыто'
+          : status === 'finished'
+            ? 'Голосование завершено — итоги опубликованы'
+            : 'Включен режим старта по расписанию (25 декабря)',
+      );
+    } catch (err) {
+      showError(err, 'Не удалось изменить статус.');
     }
-    onStateUpdated(data);
-    showSuccess(
-      status === 'active'
-        ? 'Голосование открыто'
-        : status === 'finished'
-          ? 'Голосование завершено — итоги опубликованы'
-          : 'Включен режим старта по расписанию (25 декабря)',
-    );
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -187,35 +173,45 @@ export function AdminModal({
       ? undefined
       : parsedDate.toISOString();
 
-    const res = await fetch('/api/admin/settings', {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        seasonTitle: seasonTitleInput,
-        votingStartsAt: iso,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось сохранить настройки.');
-      return;
+    try {
+      const next = await updateSettingsInSupabase(
+        {
+          seasonTitle: seasonTitleInput,
+          votingStartsAt: iso,
+          telegramBotUsername: telegramUsernameInput,
+        },
+        voterKey,
+      );
+      onStateUpdated(next);
+      showSuccess('Настройки премии сохранены в Supabase');
+    } catch (err) {
+      showError(err, 'Не удалось сохранить настройки.');
     }
-    onStateUpdated(data);
-    showSuccess('Настройки премии сохранены');
   };
 
   const handleGenerateTelegramCode = async () => {
     setActionErr(null);
-    const res = await fetch('/api/admin/telegram-link-code', {
-      method: 'POST',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось создать код.');
-      return;
+    try {
+      const code = await createTelegramLinkCodeInSupabase();
+      setLinkCode(code);
+      showSuccess('Одноразовый код создан');
+    } catch (err) {
+      showError(err, 'Не удалось создать код.');
     }
-    setLinkCode(data.code);
+  };
+
+  const handleSeedDatabase = async () => {
+    setActionErr(null);
+    setSeedBusy(true);
+    try {
+      const next = await seedInitialDataToSupabase(voterKey);
+      onStateUpdated(next);
+      showSuccess('Стартовые 20 номинаций и 32 участника загружены');
+    } catch (err) {
+      showError(err, 'Не удалось заполнить базу.');
+    } finally {
+      setSeedBusy(false);
+    }
   };
 
   const handleResetVotes = async () => {
@@ -224,40 +220,37 @@ export function AdminModal({
       return;
     }
     setConfirmReset(false);
-    const res = await fetch('/api/admin/reset-votes', {
-      method: 'POST',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      onStateUpdated(data);
+    setActionErr(null);
+    try {
+      const next = await resetAllVotesInSupabase(voterKey);
+      onStateUpdated(next);
       showSuccess('Все голоса обнулены');
+    } catch (err) {
+      showError(err, 'Не удалось сбросить голоса.');
     }
   };
 
   const handleCreateNomination = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionErr(null);
-    const res = await fetch('/api/admin/nominations', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        title: newNomTitle,
-        description: newNomDesc,
-        category: newNomCat,
-        imageUrl: newNomImg || null,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось создать номинацию.');
-      return;
+    try {
+      const next = await createNominationInSupabase(
+        {
+          title: newNomTitle,
+          description: newNomDesc,
+          category: newNomCat,
+          imageUrl: newNomImg || null,
+        },
+        voterKey,
+      );
+      onStateUpdated(next);
+      setNewNomTitle('');
+      setNewNomDesc('');
+      setNewNomImg('');
+      showSuccess('Номинация добавлена');
+    } catch (err) {
+      showError(err, 'Не удалось создать номинацию.');
     }
-    onStateUpdated(data.state);
-    setNewNomTitle('');
-    setNewNomDesc('');
-    setNewNomImg('');
-    showSuccess('Номинация добавлена');
   };
 
   const startEditNomination = (nom: Nomination) => {
@@ -270,72 +263,66 @@ export function AdminModal({
 
   const handleSaveEditNomination = async (id: number) => {
     setActionErr(null);
-    const res = await fetch(`/api/admin/nominations/${id}`, {
-      method: 'PATCH',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        title: editTitle,
-        description: editDesc,
-        category: editCat,
-        imageUrl: editImg || null,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось обновить номинацию.');
-      return;
+    try {
+      const next = await updateNominationInSupabase(
+        id,
+        {
+          title: editTitle,
+          description: editDesc,
+          category: editCat,
+          imageUrl: editImg || null,
+        },
+        voterKey,
+      );
+      onStateUpdated(next);
+      setEditingNomId(null);
+      showSuccess('Номинация обновлена');
+    } catch (err) {
+      showError(err, 'Не удалось обновить номинацию.');
     }
-    onStateUpdated(data);
-    setEditingNomId(null);
-    showSuccess('Номинация обновлена');
   };
 
   const handleDeleteNomination = async (id: number) => {
     setActionErr(null);
-    const res = await fetch(`/api/admin/nominations/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      onStateUpdated(data);
+    try {
+      const next = await deleteNominationInSupabase(id, voterKey);
+      onStateUpdated(next);
       showSuccess('Номинация удалена');
+    } catch (err) {
+      showError(err, 'Не удалось удалить номинацию.');
     }
   };
 
   const handleAddParticipant = async (e: React.FormEvent) => {
     e.preventDefault();
     setActionErr(null);
-    const res = await fetch('/api/admin/participants', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        name: partName,
-        handle: partHandle,
-        tagline: partTagline,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось добавить участника.');
-      return;
+    try {
+      const next = await createParticipantInSupabase(
+        {
+          name: partName,
+          handle: partHandle,
+          tagline: partTagline,
+        },
+        voterKey,
+      );
+      onStateUpdated(next);
+      setPartName('');
+      setPartHandle('');
+      setPartTagline('');
+      showSuccess('Участник добавлен в состав OPG');
+    } catch (err) {
+      showError(err, 'Не удалось добавить участника.');
     }
-    onStateUpdated(data.state);
-    setPartName('');
-    setPartHandle('');
-    setPartTagline('');
-    showSuccess('Участник добавлен в состав OPG');
   };
 
   const handleDeleteParticipant = async (id: number) => {
-    const res = await fetch(`/api/admin/participants/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      onStateUpdated(data);
+    setActionErr(null);
+    try {
+      const next = await deleteParticipantInSupabase(id, voterKey);
+      onStateUpdated(next);
       showSuccess('Участник удален');
+    } catch (err) {
+      showError(err, 'Не удалось удалить участника.');
     }
   };
 
@@ -355,37 +342,34 @@ export function AdminModal({
       return;
     }
 
-    const res = await fetch('/api/admin/nominees', {
-      method: 'POST',
-      headers: authHeaders(),
-      body: JSON.stringify({
-        nominationId: targetNomId,
-        participantId,
-        label,
-        pitch,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setActionErr(data.error || 'Не удалось добавить претендента.');
-      return;
+    try {
+      const next = await addNomineeInSupabase(
+        {
+          nominationId: targetNomId,
+          participantId,
+          label,
+          pitch,
+        },
+        voterKey,
+      );
+      onStateUpdated(next);
+      setSelectedParticipantId('');
+      setCustomNomineeLabel('');
+      setNomineePitch('');
+      showSuccess('Претендент добавлен');
+    } catch (err) {
+      showError(err, 'Не удалось добавить претендента.');
     }
-    onStateUpdated(data.state);
-    setSelectedParticipantId('');
-    setCustomNomineeLabel('');
-    setNomineePitch('');
-    showSuccess('Претендент добавлен');
   };
 
   const handleDeleteNominee = async (id: number) => {
-    const res = await fetch(`/api/admin/nominees/${id}`, {
-      method: 'DELETE',
-      headers: authHeaders(),
-    });
-    const data = await res.json();
-    if (res.ok) {
-      onStateUpdated(data);
+    setActionErr(null);
+    try {
+      const next = await deleteNomineeInSupabase(id, voterKey);
+      onStateUpdated(next);
       showSuccess('Претендент удален');
+    } catch (err) {
+      showError(err, 'Не удалось удалить претендента.');
     }
   };
 
@@ -415,14 +399,21 @@ export function AdminModal({
           </div>
 
           <div className="flex items-center gap-2">
-            {adminToken && (
-              <button
-                type="button"
-                onClick={onLogout}
-                className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-[#F4F2EC]"
-              >
-                Выйти
-              </button>
+            {isAdminAuthed && (
+              <div className="flex items-center gap-2">
+                {adminEmail && (
+                  <span className="hidden sm:inline text-xs text-[#8E8E98]">
+                    {adminEmail}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void onLogout()}
+                  className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-[#A1A1AA] hover:text-[#F4F2EC]"
+                >
+                  Выйти
+                </button>
+              </div>
             )}
             <button
               type="button"
@@ -436,7 +427,7 @@ export function AdminModal({
         </div>
 
         <div className="overflow-y-auto p-6 space-y-6">
-          {!adminToken ? (
+          {!isAdminAuthed ? (
             <form
               onSubmit={handleAuthSubmit}
               className="mx-auto max-w-md space-y-4 rounded-xl border border-white/10 bg-[#09090B] p-6"
@@ -444,33 +435,62 @@ export function AdminModal({
               <div className="flex items-center gap-2.5 text-[#E7C86E]">
                 <KeyRound className="w-5 h-5" />
                 <h3 className="text-base font-semibold">
-                  {authStatus?.needsSetup
-                    ? 'Создайте пароль администратора'
-                    : 'Вход в админ-панель'}
+                  Вход в админ-панель (Supabase Auth)
                 </h3>
               </div>
 
               <p className="text-xs text-[#A1A1AA] leading-relaxed">
-                {authStatus?.needsSetup
-                  ? 'Задайте пароль организатора для первого запуска. Он сохранится в зашифрованном виде на сервере.'
-                  : 'Введите пароль администратора (или ADMIN_PASSCODE из настроек сервера).'}
+                Войдите под учетной записью администратора, созданной в разделе
+                Authentication вашего проекта Supabase.
               </p>
+
+              {!isSupabaseConfigured && (
+                <div
+                  role="alert"
+                  className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed"
+                >
+                  Сейчас приложение запущено в режиме предпросмотра без подключения к
+                  базе. Добавьте переменные окружения{' '}
+                  <span className="font-mono-num">VITE_SUPABASE_URL</span> и{' '}
+                  <span className="font-mono-num">VITE_SUPABASE_ANON_KEY</span> на
+                  Vercel или в <span className="font-mono-num">.env</span> и выполните
+                  скрипт <span className="font-mono-num">supabase/schema.sql</span>.
+                </div>
+              )}
+
+              <div>
+                <label
+                  htmlFor="admin-email-input"
+                  className="block text-xs text-[#A1A1AA] mb-1.5"
+                >
+                  Email администратора
+                </label>
+                <input
+                  id="admin-email-input"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="admin@example.com"
+                  className="w-full rounded-lg border border-white/15 bg-[#111115] px-3.5 py-2.5 text-sm text-[#F4F2EC] focus:border-[#D4AF37] focus:outline-none"
+                />
+              </div>
 
               <div>
                 <label
                   htmlFor="admin-password-input"
                   className="block text-xs text-[#A1A1AA] mb-1.5"
                 >
-                  Пароль администратора
+                  Пароль
                 </label>
                 <input
                   id="admin-password-input"
                   type="password"
                   required
-                  minLength={4}
+                  minLength={6}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Минимум 4 символа"
+                  placeholder="Введите пароль"
                   className="w-full rounded-lg border border-white/15 bg-[#111115] px-3.5 py-2.5 text-sm text-[#F4F2EC] focus:border-[#D4AF37] focus:outline-none"
                 />
               </div>
@@ -483,14 +503,10 @@ export function AdminModal({
 
               <button
                 type="submit"
-                disabled={authBusy}
+                disabled={authBusy || !isSupabaseConfigured}
                 className="w-full rounded-lg bg-[#D4AF37] px-4 py-2.5 text-sm font-semibold text-[#09090B] hover:bg-[#E7C86E] disabled:opacity-60 transition-colors"
               >
-                {authBusy
-                  ? 'Проверка...'
-                  : authStatus?.needsSetup
-                    ? 'Сохранить пароль и войти'
-                    : 'Войти'}
+                {authBusy ? 'Проверка...' : 'Войти'}
               </button>
             </form>
           ) : (
@@ -540,7 +556,7 @@ export function AdminModal({
                 <div className="space-y-6">
                   <div className="rounded-xl border border-white/10 bg-[#09090B] p-5 space-y-4">
                     <div className="text-sm font-semibold text-[#F4F2EC]">
-                      Этап голосования (меняется мгновенно для всех)
+                      Этап голосования (меняется мгновенно для всех через Supabase)
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <button
@@ -595,9 +611,9 @@ export function AdminModal({
                     className="rounded-xl border border-white/10 bg-[#09090B] p-5 space-y-4"
                   >
                     <div className="text-sm font-semibold text-[#F4F2EC]">
-                      Название сезона и дата старта
+                      Название сезона, дата старта и Telegram-бот
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                       <div>
                         <label
                           htmlFor="season-title-input"
@@ -628,6 +644,22 @@ export function AdminModal({
                           className="w-full rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-sm text-[#F4F2EC] focus:border-[#D4AF37] focus:outline-none"
                         />
                       </div>
+                      <div>
+                        <label
+                          htmlFor="tg-username-input"
+                          className="block text-xs text-[#8E8E98] mb-1"
+                        >
+                          Username Telegram-бота
+                        </label>
+                        <input
+                          id="tg-username-input"
+                          type="text"
+                          value={telegramUsernameInput}
+                          onChange={(e) => setTelegramUsernameInput(e.target.value)}
+                          placeholder="slay_opg_bot"
+                          className="w-full rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-sm text-[#F4F2EC] focus:border-[#D4AF37] focus:outline-none"
+                        />
+                      </div>
                     </div>
                     <button
                       type="submit"
@@ -643,8 +675,13 @@ export function AdminModal({
                         Привязать свой Telegram к /admin
                       </div>
                       <p className="text-xs text-[#8E8E98]">
-                        Создайте одноразовый код и отправьте боту команду{' '}
-                        <span className="font-mono-num text-[#F4F2EC]">/linkadmin КОД</span>.
+                        Создайте одноразовый код (хранится в таблице{' '}
+                        <span className="font-mono-num">telegram_link_codes</span>) и
+                        отправьте боту{' '}
+                        <span className="font-mono-num text-[#F4F2EC]">
+                          /linkadmin КОД
+                        </span>
+                        .
                       </p>
                       <button
                         type="button"
@@ -679,6 +716,29 @@ export function AdminModal({
                       </button>
                     </div>
                   </div>
+
+                  {state.nominations.length < 20 && (
+                    <div className="rounded-xl border border-white/10 bg-[#09090B] p-5 flex flex-wrap items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2 text-sm font-semibold text-[#F4F2EC]">
+                          <Database className="w-4 h-4 text-[#D4AF37]" />
+                          <span>Загрузить стартовый набор в Supabase</span>
+                        </div>
+                        <p className="text-xs text-[#8E8E98]">
+                          Добавляет недостающих участников из списка (32 чел.) и
+                          номинации сезона (20 шт.) без перезаписи существующих записей.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={seedBusy}
+                        onClick={() => void handleSeedDatabase()}
+                        className="rounded-lg border border-[#D4AF37]/50 px-4 py-2 text-xs font-semibold text-[#E7C86E] hover:bg-[#D4AF37] hover:text-[#09090B] disabled:opacity-60 transition-colors"
+                      >
+                        {seedBusy ? 'Загрузка...' : 'Заполнить стартовые данные'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -757,14 +817,14 @@ export function AdminModal({
                           htmlFor="new-nom-img"
                           className="block text-xs text-[#8E8E98] mb-1"
                         >
-                          Ссылка на изображение (или загрузите файл)
+                          Ссылка на изображение (или загрузите в Supabase Storage)
                         </label>
                         <input
                           id="new-nom-img"
                           type="text"
                           value={newNomImg}
                           onChange={(e) => setNewNomImg(e.target.value)}
-                          placeholder="/uploads/... или https://..."
+                          placeholder="https://..."
                           className="w-full rounded-lg border border-white/15 bg-[#111115] px-3 py-2 text-sm text-[#F4F2EC] focus:border-[#D4AF37] focus:outline-none"
                         />
                       </div>
@@ -779,6 +839,7 @@ export function AdminModal({
                           onChange={(e) => {
                             const f = e.target.files?.[0];
                             if (f) void handleFileUpload(f, setNewNomImg);
+                            e.target.value = '';
                           }}
                         />
                       </label>
@@ -898,6 +959,7 @@ export function AdminModal({
                                     onChange={(e) => {
                                       const f = e.target.files?.[0];
                                       if (f) void handleFileUpload(f, setEditImg);
+                                      e.target.value = '';
                                     }}
                                   />
                                 </label>
@@ -1098,7 +1160,7 @@ export function AdminModal({
                             type="button"
                             onClick={() => void handleDeleteNominee(item.id)}
                             aria-label={`Удалить претендента ${item.label}`}
-                            className="rounded p-1 text-red-300 hover:bg-red-950/40"
+                            className="shrink-0 rounded p-1 text-red-300 hover:bg-red-950/40"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>

@@ -214,6 +214,262 @@ export function formatVotingStartLabel(iso: string): string {
   });
 }
 
+export interface SettingRow {
+  key: string;
+  value: string;
+}
+
+export interface ParticipantRow {
+  id: number;
+  name: string;
+  handle: string;
+  tagline: string;
+  avatar_url: string | null;
+}
+
+export interface NominationRow {
+  id: number;
+  slug: string;
+  title: string;
+  description: string;
+  category: string;
+  image_url: string | null;
+  sort_order: number;
+}
+
+export interface NomineeRow {
+  id: number;
+  nomination_id: number;
+  participant_id: number | null;
+  custom_label: string;
+  pitch: string;
+  sort_order: number;
+}
+
+export interface VoteRow {
+  nomination_id: number;
+  nominee_id: number;
+  voter_key: string;
+  source: string;
+}
+
+export function assembleAwardsState(input: {
+  settings: SettingRow[];
+  participants: ParticipantRow[];
+  nominations: NominationRow[];
+  nominees: NomineeRow[];
+  votes: VoteRow[];
+  voterKey: string;
+  envTelegramUsername?: string | null;
+  nowMs?: number;
+}): AwardsStatePayload {
+  const settingsMap = new Map<string, string>();
+  for (const row of input.settings) {
+    settingsMap.set(row.key, row.value);
+  }
+
+  const seasonTitle = settingsMap.get('season_title')?.trim() || 'Премия Slay OPG 2026';
+  const rawStatus = settingsMap.get('voting_status') ?? 'scheduled';
+  const status: VotingStatus =
+    rawStatus === 'active' || rawStatus === 'finished' ? rawStatus : 'scheduled';
+  const votingStartsAt =
+    settingsMap.get('voting_starts_at')?.trim() || DEFAULT_VOTING_START_ISO;
+  const effectivePhase = resolveEffectivePhase(
+    status,
+    votingStartsAt,
+    input.nowMs ?? Date.now(),
+  );
+
+  const dbTelegramUsername =
+    settingsMap.get('telegram_bot_username')?.trim().replace(/^@+/, '') || null;
+  const telegramUsername =
+    dbTelegramUsername ||
+    input.envTelegramUsername?.trim().replace(/^@+/, '') ||
+    null;
+
+  const adminIdsRaw = settingsMap.get('telegram_admin_ids') ?? '';
+  const adminCount = adminIdsRaw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean).length;
+
+  const participants: Participant[] = [...input.participants]
+    .sort((a, b) => a.id - b.id)
+    .map((r) => ({
+      id: r.id,
+      name: r.name,
+      handle: r.handle ?? '',
+      tagline: r.tagline ?? '',
+      avatarUrl: sanitizeImageUrl(r.avatar_url),
+    }));
+
+  const participantNameById = new Map<number, string>();
+  for (const p of participants) {
+    participantNameById.set(p.id, p.name);
+  }
+
+  const voteStats = new Map<
+    number,
+    { total: number; web: number; telegram: number }
+  >();
+  const myVotes: Record<number, number> = {};
+  const normalizedVoterKey = input.voterKey.trim();
+
+  for (const vote of input.votes) {
+    const stat = voteStats.get(vote.nominee_id) ?? {
+      total: 0,
+      web: 0,
+      telegram: 0,
+    };
+    stat.total += 1;
+    if (vote.source === 'telegram') {
+      stat.telegram += 1;
+    } else {
+      stat.web += 1;
+    }
+    voteStats.set(vote.nominee_id, stat);
+
+    if (normalizedVoterKey && vote.voter_key === normalizedVoterKey) {
+      myVotes[vote.nomination_id] = vote.nominee_id;
+    }
+  }
+
+  const nomineesByNomination = new Map<number, Nominee[]>();
+  for (const row of input.nominees) {
+    const stat = voteStats.get(row.id) ?? { total: 0, web: 0, telegram: 0 };
+    const resolvedLabel =
+      row.participant_id && participantNameById.has(row.participant_id)
+        ? (participantNameById.get(row.participant_id) as string)
+        : row.custom_label;
+    const list = nomineesByNomination.get(row.nomination_id) ?? [];
+    list.push({
+      id: row.id,
+      nominationId: row.nomination_id,
+      participantId: row.participant_id,
+      label: resolvedLabel,
+      pitch: row.pitch ?? '',
+      votes: stat.total,
+      webVotes: stat.web,
+      telegramVotes: stat.telegram,
+      sortOrder: row.sort_order ?? 0,
+    });
+    nomineesByNomination.set(row.nomination_id, list);
+  }
+
+  const nominations: Nomination[] = [...input.nominations]
+    .sort((a, b) => {
+      if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order;
+      return a.id - b.id;
+    })
+    .map((row) => {
+      const nominees = (nomineesByNomination.get(row.id) ?? []).sort((a, b) => {
+        if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+        return a.id - b.id;
+      });
+      const totalVotes = nominees.reduce((sum, n) => sum + n.votes, 0);
+      const category = NOMINATION_CATEGORIES.includes(
+        row.category as NominationCategory,
+      )
+        ? (row.category as NominationCategory)
+        : 'Специальные';
+
+      return {
+        id: row.id,
+        slug: row.slug,
+        title: row.title,
+        description: row.description ?? '',
+        category,
+        imageUrl: sanitizeImageUrl(row.image_url),
+        sortOrder: row.sort_order ?? 0,
+        nominees,
+        totalVotes,
+      };
+    });
+
+  const totalVotes = nominations.reduce((sum, n) => sum + n.totalVotes, 0);
+
+  return {
+    seasonTitle,
+    status,
+    effectivePhase,
+    votingStartsAt,
+    totalVotes,
+    totalParticipants: participants.length,
+    nominations,
+    participants,
+    myVotes,
+    telegram: {
+      configured: Boolean(telegramUsername),
+      running: Boolean(telegramUsername),
+      username: telegramUsername,
+      adminCount,
+    },
+    serverTime: new Date(input.nowMs ?? Date.now()).toISOString(),
+  };
+}
+
+export function buildPreviewAwardsState(
+  envTelegramUsername?: string | null,
+  nowMs: number = Date.now(),
+): AwardsStatePayload {
+  const participants: ParticipantRow[] = INITIAL_PARTICIPANTS_SEED.map((p, idx) => ({
+    id: idx + 1,
+    name: p.name,
+    handle: p.handle,
+    tagline: p.tagline,
+    avatar_url: null,
+  }));
+
+  const participantIdByHandle = new Map<string, number>();
+  for (const p of participants) {
+    participantIdByHandle.set(p.handle, p.id);
+  }
+
+  let nextNomineeId = 1;
+  const nominations: NominationRow[] = [];
+  const nominees: NomineeRow[] = [];
+
+  INITIAL_NOMINATIONS_SEED.forEach((nom, idx) => {
+    const nomId = idx + 1;
+    nominations.push({
+      id: nomId,
+      slug: `${slugifyTitle(nom.title)}-${nomId}`,
+      title: nom.title,
+      description: nom.description,
+      category: nom.category,
+      image_url: nom.imageUrl,
+      sort_order: nomId,
+    });
+    nom.nominees.forEach((n, nIdx) => {
+      nominees.push({
+        id: nextNomineeId++,
+        nomination_id: nomId,
+        participant_id: n.participantHandle
+          ? (participantIdByHandle.get(n.participantHandle) ?? null)
+          : null,
+        custom_label: n.label,
+        pitch: n.pitch,
+        sort_order: nIdx + 1,
+      });
+    });
+  });
+
+  return assembleAwardsState({
+    settings: [
+      { key: 'season_title', value: 'Премия Slay OPG 2026' },
+      { key: 'voting_status', value: 'scheduled' },
+      { key: 'voting_starts_at', value: DEFAULT_VOTING_START_ISO },
+    ],
+    participants,
+    nominations,
+    nominees,
+    votes: [],
+    voterKey: '',
+    envTelegramUsername,
+    nowMs,
+  });
+}
+
 export const NOMINATION_IMAGE_PRESETS = [
   { label: 'Корона', url: CROWN_IMAGE },
   { label: 'Сцена', url: HERO_STAGE_IMAGE },
