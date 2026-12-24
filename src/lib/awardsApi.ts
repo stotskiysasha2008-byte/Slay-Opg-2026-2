@@ -173,32 +173,38 @@ export async function castVoteInSupabase(input: {
     throw new Error('Голосование завершено администратором.');
   }
 
-  const voterKey = normalizeVoterKey(input.voterKey);
-  const voterName = (input.voterName || 'Гость сайта').trim().slice(0, 80);
+  const rawTgUser = localStorage.getItem('tg_user');
+  if (!rawTgUser) {
+    throw new Error('Сначала войди через Telegram, чтобы проголосовать.');
+  }
 
-  const { error } = await supabase.from('votes').upsert(
-    {
+  let telegramUser: { id: number | string };
+  try {
+    telegramUser = JSON.parse(rawTgUser);
+  } catch {
+    throw new Error('Ошибка данных Telegram. Войди ещё раз.');
+  }
+
+  const response = await fetch('/api/vote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      telegramUser,
       nomination_id: input.nominationId,
       nominee_id: input.nomineeId,
-      voter_key: voterKey,
-      voter_name: voterName,
-      source: 'web',
-    },
-    { onConflict: 'nomination_id,voter_key' },
-  );
+    }),
+  });
 
-  if (error) {
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data?.ok) {
     throw new Error(
-      formatSupabaseError(
-        error,
-        'Не удалось сохранить голос. Проверьте, что голосование открыто и RLS настроен.',
-      ),
+      data?.error || 'Не удалось сохранить голос. Проверьте вход через Telegram.',
     );
   }
 
-  return fetchAwardsState(voterKey);
-}
+  return fetchAwardsState(`tg_${telegramUser.id}`);
 
+}
 // ---------- Admin Auth (Supabase Auth) ----------
 
 export async function getAdminSession(): Promise<Session | null> {
