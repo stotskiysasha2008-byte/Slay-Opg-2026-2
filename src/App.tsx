@@ -180,6 +180,7 @@ export default function App() {
       <Header
         isAdminAuthed={isAdminAuthed}
         onOpenAdmin={() => setAdminModalOpen(true)}
+        botUsername={state.telegram.username || ''}
       />
 
       <main>
