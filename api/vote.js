@@ -1,4 +1,4 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { createClient } from '@supabase/supabase-js';
 
 const supabase = createClient(
@@ -6,27 +6,32 @@ const supabase = createClient(
   process.env.SUPABASE_SERVICE_ROLE_KEY
 );
 
-// Проверяем, что данные реально подписаны Telegram
-function verifyTelegramAuth(data, botToken) {
-  const { hash, ...rest } = data;
-  if (!hash) return false;
+function verifySession(token) {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
 
-  const checkString = Object.keys(rest)
-    .sort()
-    .map((key) => `${key}=${rest[key]}`)
-    .join('\n');
+  const [body, sig] = parts;
+  const secret = process.env.AUTH_SESSION_SECRET || process.env.TELEGRAM_BOT_TOKEN;
+  if (!secret) return null;
 
-  const secretKey = crypto.createHash('sha256').update(botToken).digest();
-  const hmac = crypto
-    .createHmac('sha256', secretKey)
-    .update(checkString)
-    .digest('hex');
+  const expectedSig = crypto
+    .createHmac('sha256', secret)
+    .update(body)
+    .digest('base64url');
 
-  if (hmac !== hash) return false;
+  const sigBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expectedBuf.length) return null;
+  if (!crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
 
-  // Защита от повторной отправки старого входа (старше 1 часа)
-  const now = Math.floor(Date.now() / 1000);
-  return now - Number(rest.auth_date) < 3600;
+  try {
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!payload?.uid || !payload?.exp || Date.now() > payload.exp) return null;
+    return payload;
+  } catch {
+    return null;
+  }
 }
 
 export default async function handler(req, res) {
@@ -35,20 +40,19 @@ export default async function handler(req, res) {
   }
 
   try {
-    const { telegramUser, nomination_id, nominee_id } = req.body;
+    const { sessionToken, nomination_id, nominee_id } = req.body || {};
 
-    // 1. Проверка подписи Telegram
-    const isValid = verifyTelegramAuth(
-      telegramUser,
-      process.env.TELEGRAM_BOT_TOKEN
-    );
-    if (!isValid) {
-      return res.status(401).json({ error: 'Неверная подпись Telegram' });
+    if (!nomination_id || !nominee_id) {
+      return res.status(400).json({ error: 'Не указаны nomination_id или nominee_id' });
     }
 
-    const voterKey = `tg_${telegramUser.id}`;
+    const session = verifySession(sessionToken);
+    if (!session) {
+      return res.status(401).json({ error: 'Требуется вход через Telegram-бота' });
+    }
 
-    // 2. Записываем или обновляем голос (обходит RLS благодаря service_role)
+    const voterKey = `tg_${session.uid}`;
+
     const { error } = await supabase
       .from('votes')
       .upsert(

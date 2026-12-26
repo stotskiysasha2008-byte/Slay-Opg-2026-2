@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { LogOut, Send, ShieldCheck } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Loader2, LogOut, Send, ShieldCheck } from 'lucide-react';
 import { TelegramBotStatus } from '../lib/awardsLogic';
 
 interface TelegramSectionProps {
@@ -10,20 +10,19 @@ interface TelegramSectionProps {
 interface TelegramAuthUser {
   id: number;
   first_name: string;
-  last_name?: string;
-  username?: string;
-  auth_date: number;
-  hash: string;
+  username?: string | null;
 }
 
 const TG_STORAGE_KEY = 'tg_user';
+const TG_TOKEN_KEY = 'tg_session_token';
 
 function readStoredTelegramUser(): TelegramAuthUser | null {
   try {
     const raw = window.localStorage.getItem(TG_STORAGE_KEY);
-    if (!raw) return null;
+    const token = window.localStorage.getItem(TG_TOKEN_KEY);
+    if (!raw || !token) return null;
     const parsed = JSON.parse(raw) as TelegramAuthUser;
-    if (!parsed || !parsed.id || !parsed.hash) return null;
+    if (!parsed || !parsed.id) return null;
     return parsed;
   } catch {
     return null;
@@ -31,55 +30,84 @@ function readStoredTelegramUser(): TelegramAuthUser | null {
 }
 
 export function TelegramSection({ telegram, onOpenAdmin }: TelegramSectionProps) {
-  const widgetRef = useRef<HTMLDivElement>(null);
   const [tgUser, setTgUser] = useState<TelegramAuthUser | null>(() =>
     readStoredTelegramUser(),
   );
+  const [pendingCode, setPendingCode] = useState<string | null>(null);
+  const [loadingStart, setLoadingStart] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const botUsername = telegram.username?.trim().replace(/^@+/, '') || '';
 
   useEffect(() => {
-    if (!botUsername || !widgetRef.current) return;
+    if (!pendingCode) return;
 
-    const callbackName = '__slayOpgTelegramAuth';
-    (window as unknown as Record<string, unknown>)[callbackName] = (
-      user: TelegramAuthUser,
-    ) => {
+    const timer = window.setInterval(async () => {
       try {
-        window.localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(user));
+        const res = await fetch(
+          `/api/telegram-auth-status?code=${encodeURIComponent(pendingCode)}`,
+        );
+        const data = await res.json().catch(() => ({}));
+
+        if (data?.status === 'verified' && data?.user && data?.sessionToken) {
+          try {
+            window.localStorage.setItem(TG_STORAGE_KEY, JSON.stringify(data.user));
+            window.localStorage.setItem(TG_TOKEN_KEY, String(data.sessionToken));
+          } catch {
+            // игнорируем ошибки хранилища
+          }
+          setTgUser(data.user);
+          setPendingCode(null);
+          setAuthError(null);
+          window.dispatchEvent(new Event('tg-auth-changed'));
+        } else if (data?.status === 'expired' || data?.status === 'consumed') {
+          setPendingCode(null);
+          setAuthError('Ссылка для входа устарела. Нажмите кнопку ещё раз.');
+        }
       } catch {
-        // игнорируем ошибки хранилища
+        // ждём следующую попытку
       }
-      setTgUser(user);
-      window.dispatchEvent(new Event('tg-auth-changed'));
-    };
+    }, 2000);
 
-    const script = document.createElement('script');
-    script.src = 'https://telegram.org/js/telegram-widget.js?22';
-    script.setAttribute('data-telegram-login', botUsername);
-    script.setAttribute('data-size', 'large');
-    script.setAttribute('data-onauth', `${callbackName}(user)`);
-    script.setAttribute('data-request-access', 'write');
-    script.async = true;
+    return () => window.clearInterval(timer);
+  }, [pendingCode]);
 
-    widgetRef.current.innerHTML = '';
-    widgetRef.current.appendChild(script);
+  const handleBotLogin = async () => {
+    if (!botUsername) return;
+    setAuthError(null);
+    setLoadingStart(true);
 
-    return () => {
-      if (widgetRef.current) {
-        widgetRef.current.innerHTML = '';
+    try {
+      const res = await fetch('/api/telegram-auth-start', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.code) {
+        setAuthError(data?.error || 'Не удалось создать ссылку для входа.');
+        return;
       }
-      delete (window as unknown as Record<string, unknown>)[callbackName];
-    };
-  }, [botUsername]);
+
+      const code = String(data.code);
+      setPendingCode(code);
+      window.open(
+        `https://t.me/${botUsername}?start=auth_${code}`,
+        '_blank',
+        'noopener,noreferrer',
+      );
+    } catch {
+      setAuthError('Ошибка сети при создании ссылки для входа.');
+    } finally {
+      setLoadingStart(false);
+    }
+  };
 
   const handleLogout = () => {
     try {
       window.localStorage.removeItem(TG_STORAGE_KEY);
+      window.localStorage.removeItem(TG_TOKEN_KEY);
     } catch {
       // игнорируем ошибки хранилища
     }
     setTgUser(null);
+    setPendingCode(null);
     window.dispatchEvent(new Event('tg-auth-changed'));
   };
 
@@ -132,7 +160,7 @@ export function TelegramSection({ telegram, onOpenAdmin }: TelegramSectionProps)
                 )}
               </div>
 
-              <div className="border-t border-white/10 pt-4 space-y-2">
+              <div className="border-t border-white/10 pt-4 space-y-2.5">
                 <div className="text-xs text-[#8E8E98]">
                   Вход для голосования на сайте
                 </div>
@@ -157,7 +185,49 @@ export function TelegramSection({ telegram, onOpenAdmin }: TelegramSectionProps)
                     </button>
                   </div>
                 ) : botUsername ? (
-                  <div ref={widgetRef} className="min-h-[40px]" />
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={handleBotLogin}
+                        disabled={loadingStart}
+                        className="inline-flex items-center gap-2 rounded-lg bg-[#2AABEE] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#229ED9] disabled:opacity-60 transition-colors"
+                      >
+                        {loadingStart || pendingCode ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Send className="w-4 h-4" />
+                        )}
+                        <span>
+                          {pendingCode
+                            ? 'Ожидание подтверждения в боте...'
+                            : 'Войти через Telegram-бота'}
+                        </span>
+                      </button>
+
+                      {pendingCode && (
+                        <a
+                          href={`https://t.me/${botUsername}?start=auth_${pendingCode}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-xs text-[#D4AF37] hover:underline"
+                        >
+                          Открыть бота ещё раз
+                        </a>
+                      )}
+                    </div>
+
+                    {pendingCode && (
+                      <div className="text-xs text-[#A1A1AA]">
+                        Нажмите <strong className="text-white">Start</strong> в открывшемся
+                        чате с ботом и вернитесь сюда — вход подтвердится автоматически.
+                      </div>
+                    )}
+
+                    {authError && (
+                      <div className="text-xs text-rose-400">{authError}</div>
+                    )}
+                  </div>
                 ) : (
                   <div className="text-xs text-[#A1A1AA]">
                     Чтобы появилась кнопка входа через Telegram, укажите username бота в

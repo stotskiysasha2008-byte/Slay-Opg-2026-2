@@ -174,8 +174,9 @@ export async function castVoteInSupabase(input: {
   }
 
   const rawTgUser = localStorage.getItem('tg_user');
-  if (!rawTgUser) {
-    throw new Error('Сначала войди через Telegram, чтобы проголосовать.');
+  const sessionToken = localStorage.getItem('tg_session_token');
+  if (!rawTgUser || !sessionToken) {
+    throw new Error('Сначала войди через Telegram-бота, чтобы проголосовать.');
   }
 
   let telegramUser: { id: number | string };
@@ -189,7 +190,7 @@ export async function castVoteInSupabase(input: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      telegramUser,
+      sessionToken,
       nomination_id: input.nominationId,
       nominee_id: input.nomineeId,
     }),
@@ -198,13 +199,13 @@ export async function castVoteInSupabase(input: {
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data?.ok) {
     throw new Error(
-      data?.error || 'Не удалось сохранить голос. Проверьте вход через Telegram.',
+      data?.error || 'Не удалось сохранить голос. Проверьте вход через Telegram-бота.',
     );
   }
 
   return fetchAwardsState(`tg_${telegramUser.id}`);
-
 }
+
 // ---------- Admin Auth (Supabase Auth) ----------
 
 export async function getAdminSession(): Promise<Session | null> {
