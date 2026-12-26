@@ -47,7 +47,7 @@ export async function fetchAwardsState(rawVoterKey: string): Promise<AwardsState
     return buildPreviewAwardsState(envTelegramUsername);
   }
 
-  const [settingsRes, participantsRes, nominationsRes, nomineesRes, resultsRes] =
+  const [settingsRes, participantsRes, nominationsRes, nomineesRes, votesRes] =
     await Promise.all([
       supabase.from('settings').select('key, value'),
       supabase
@@ -64,16 +64,15 @@ export async function fetchAwardsState(rawVoterKey: string): Promise<AwardsState
         .select('id, nomination_id, participant_id, custom_label, pitch, sort_order')
         .order('sort_order', { ascending: true })
         .order('id', { ascending: true }),
-      fetch('/api/results')
-        .then((r) => (r.ok ? r.json() : { showResults: false, results: [] }))
-        .catch(() => ({ showResults: false, results: [] })),
+      supabase.from('votes').select('nomination_id, nominee_id, voter_key, source'),
     ]);
 
   const firstError =
     settingsRes.error ||
     participantsRes.error ||
     nominationsRes.error ||
-    nomineesRes.error;
+    nomineesRes.error ||
+    votesRes.error;
 
   if (firstError) {
     throw new Error(
@@ -83,29 +82,12 @@ export async function fetchAwardsState(rawVoterKey: string): Promise<AwardsState
 
   const voterKey = rawVoterKey.trim() ? normalizeVoterKey(rawVoterKey) : '';
 
-  // Если показ выключен — results будет пустым массивом []
-  // Если включен — разворачиваем подсчитанные голоса обратно в массив для assembleAwardsState
-  const votes: VoteRow[] = [];
-  if (resultsRes?.showResults && Array.isArray(resultsRes.results)) {
-    for (const row of resultsRes.results) {
-      const count = Number(row.count) || 0;
-      for (let i = 0; i < count; i += 1) {
-        votes.push({
-          nomination_id: Number(row.nomination_id),
-          nominee_id: Number(row.nominee_id),
-          voter_key: '',
-          source: 'telegram',
-        } as VoteRow);
-      }
-    }
-  }
-
   return assembleAwardsState({
     settings: (settingsRes.data ?? []) as SettingRow[],
     participants: (participantsRes.data ?? []) as ParticipantRow[],
     nominations: (nominationsRes.data ?? []) as NominationRow[],
     nominees: (nomineesRes.data ?? []) as NomineeRow[],
-    votes,
+    votes: (votesRes.data ?? []) as VoteRow[],
     voterKey,
     envTelegramUsername,
   });
